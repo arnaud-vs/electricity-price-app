@@ -31,6 +31,9 @@ Notifications.setNotificationHandler({
   handleNotification: async () => ({ shouldShowBanner: true, shouldShowList: true, shouldPlaySound: true, shouldSetBadge: false }),
 })
 
+// Last prices per zone, so the chart shows values right away and only updates when new ones arrive.
+const cached = (z: Zone): Prices | null => JSON.parse(Storage.getItemSync(`prices:${z}`) ?? 'null')
+
 const hhmm = (t: string | number) => new Date(t).toLocaleTimeString('en-GB', { timeZone: TZ, hour: '2-digit', minute: '2-digit' })
 
 // ponytail: iOS only. Android 13+ also needs Notifications.setNotificationChannelAsync before asking.
@@ -49,7 +52,7 @@ export default function App() {
 
 function Home() {
   const [zone, setZone] = useState<Zone>(() => (Storage.getItemSync('zone') as Zone | null) ?? 'BE')
-  const [prices, setPrices] = useState<Prices | null>(null)
+  const [prices, setPrices] = useState<Prices | null>(() => cached(zone))
   const [error, setError] = useState(false)
   const [refreshing, setRefreshing] = useState(false)
   const [fields, setFields] = useState(EMPTY)
@@ -62,7 +65,9 @@ function Home() {
     try {
       const res = await fetch(`${API}/prices?zone=${zone}`)
       if (!res.ok) throw new Error(String(res.status))
-      setPrices(await res.json())
+      const text = await res.text()
+      Storage.setItemSync(`prices:${zone}`, text)
+      setPrices(JSON.parse(text))
       setError(false)
     } catch {
       setError(true)
@@ -70,7 +75,7 @@ function Home() {
   }, [zone])
 
   useEffect(() => {
-    setPrices(null)
+    setPrices(cached(zone))
     load()
     const timer = setInterval(load, 5 * 60e3)
     const sub = AppState.addEventListener('change', s => { if (s === 'active') load() })

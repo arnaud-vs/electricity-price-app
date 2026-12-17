@@ -4,8 +4,14 @@ on:
   schedule:
     - cron: '0 6 */3 * *'
   workflow_dispatch:
+permissions:
+  actions: write
 jobs:
   ping:
     runs-on: ubuntu-latest
     steps:
       - run: curl -fsS "${{ secrets.SUPABASE_FUNCTIONS_URL }}/prices" > /dev/null
+      # GitHub disables scheduled workflows after 60 days without repo activity; re-enabling resets that clock.
+      - run: gh api -X PUT "repos/${{ github.repository }}/actions/workflows/keepalive.yml/enable"
+        env:
+          GH_TOKEN: ${{ github.token }}

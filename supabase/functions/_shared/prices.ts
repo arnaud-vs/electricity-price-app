@@ -1,11 +1,12 @@
-// Day-ahead (ENTSO-E) and imbalance (Elia for BE, TenneT for NL) prices for one calendar day.
+// Day-ahead (ENTSO-E) and imbalance (Elia for BE, TenneT for NL, AEP-Schätzer for DE) prices for one calendar day.
 // Every price is { t: ISO UTC start of the quarter-hour, p: €/MWh }. NL imbalance also has p2:
 // p is the shortage price, p2 the surplus price (equal except in regulation state 2).
 
 export type Point = { t: string; p: number; p2?: number }
-export type Zone = 'BE' | 'NL'
-export const ZONES: Zone[] = ['BE', 'NL']
-const EIC: Record<Zone, string> = { BE: '10YBE----------2', NL: '10YNL----------L' }
+export type Zone = 'BE' | 'NL' | 'DE'
+export const ZONES: Zone[] = ['BE', 'NL', 'DE']
+// DE is the DE-LU bidding zone. Its final imbalance price (reBAP) comes weeks later, so DE uses the TSOs' live estimate.
+const EIC: Record<Zone, string> = { BE: '10YBE----------2', NL: '10YNL----------L', DE: '10Y1001A1001A82H' }
 
 const QH = 15 * 60e3
 const TZ = 'Europe/Brussels' // Amsterdam keeps the same clock, so one timezone covers both zones
@@ -42,13 +43,21 @@ export function dayBounds(date: string): [Date, Date] {
   return [midnight(date), midnight(next.toISOString().slice(0, 10))]
 }
 
-// ponytail: ods162 is the live dataset under the current imbalance methodology. Elia switches
-// methodology on 24/11/2026 (preview dataset ods212); check whether ods162 keeps updating then.
+// ods162 is Elia's live imbalance dataset; checked 19/12/2026, still updating after the 24/11/2026 methodology switch.
 // deno-lint-ignore no-explicit-any
 type Db = any // SupabaseClient; kept loose so this file stays free of npm imports for the node test
 
+// Imbalance comes from our own tables, which check-alerts fills every 5 minutes.
 export function imbalance(date: string, zone: Zone, db: Db): Promise<Point[]> {
-  return zone === 'NL' ? nl(date, db) : elia(date)
+  return zone === 'NL' ? nl(date, db) : single(zone === 'BE' ? 'imbalance_be' : 'imbalance_de', date, db)
+}
+
+async function single(table: string, date: string, db: Db): Promise<Point[]> {
+  const [from, to] = dayBounds(date)
+  const { data, error } = await db.from(table).select('t, p')
+    .gte('t', from.toISOString()).lt('t', to.toISOString()).order('t')
+  if (error) throw error
+  return (data as Point[]).map(r => ({ t: new Date(r.t).toISOString(), p: +r.p }))
 }
 
 async function nl(date: string, db: Db): Promise<Point[]> {
@@ -60,7 +69,7 @@ async function nl(date: string, db: Db): Promise<Point[]> {
     .map(r => toPoint({ ...r, t: new Date(r.t).toISOString() }))
 }
 
-async function elia(date: string): Promise<Point[]> {
+export async function elia(date: string): Promise<Point[]> {
   const [from, to] = dayBounds(date)
   const where = `datetime >= '${from.toISOString()}' and datetime < '${to.toISOString()}'`
   const res = await fetch('https://opendata.elia.be/api/explore/v2.1/catalog/datasets/ods162/records'
@@ -70,6 +79,35 @@ async function elia(date: string): Promise<Point[]> {
   return results
     .filter((r: { imbalanceprice: number | null }) => r.imbalanceprice != null)
     .map((r: { datetime: string; imbalanceprice: number }) => ({ t: new Date(r.datetime).toISOString(), p: r.imbalanceprice }))
+}
+
+// DE: AEP-Schätzer, the German TSOs' estimate of the imbalance price (reBAP), per quarter-hour at most
+// 30 minutes after it ends. netztransparenz.de Web API, OAuth client credentials (token valid 1 h),
+// max 2 requests per second per IP. Docs: WebAPI documentation v1.21, endpoint list and Format 14.
+export async function aepSchaetzer(clientId: string, clientSecret: string, from: Date, to: Date): Promise<Point[]> {
+  const auth = await fetch('https://identity.netztransparenz.de/users/connect/token', {
+    method: 'POST', headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+    body: new URLSearchParams({ grant_type: 'client_credentials', client_id: clientId, client_secret: clientSecret }),
+  })
+  if (!auth.ok) throw new Error(`netztransparenz token ${auth.status}: ${(await auth.text()).slice(0, 300)}`)
+  const { access_token } = await auth.json()
+  const fmt = (d: Date) => d.toISOString().slice(0, 19)
+  const res = await fetch(`https://ds.netztransparenz.de/api/v1/data/NrvSaldo/AepSchaetzer/Betrieblich/${fmt(from)}/${fmt(to)}`,
+    { headers: { Authorization: `Bearer ${access_token}` } })
+  if (!res.ok) throw new Error(`netztransparenz ${res.status}: ${(await res.text()).slice(0, 300)}`)
+  return parseAep(await res.text())
+}
+
+// Format 14: Datum;Zeitzone;von;bis;Datenkategorie;Datentyp;Einheit;AEP-Schätzer;Status, e.g.
+// 10.06.2023;UTC;13:00;13:15;AEP-Schätzer;Betrieblich;EUR/MWh;248,16;0,00. Some statuses carry no estimate (empty value).
+export function parseAep(csv: string): Point[] {
+  return csv.trim().split(/\r?\n/).slice(1).flatMap(line => {
+    const [date, tz, from, , , , , value] = line.split(';').map(x => x.trim())
+    const [d, m, y] = date.split('.')
+    const p = Number(value?.replace(/\./g, '').replace(',', '.'))
+    if (tz !== 'UTC' || !value || !Number.isFinite(p)) return []
+    return [{ t: new Date(`${y}-${m}-${d}T${from}:00Z`).toISOString(), p }]
+  })
 }
 
 // NL: TenneT settlement prices only arrive the next day (and allow 25 requests a day), so today's
@@ -111,6 +149,16 @@ export const toPoint = (r: IspRow): Point => {
   if (up != null && down != null) return { t: r.t, p: Math.max(up, mid ?? up), p2: Math.min(down, mid ?? down) }
   const p = up ?? down ?? mid!
   return { t: r.t, p, p2: p }
+}
+
+// ENTSO-E takes ~10 s per request, so full days are kept in the day_ahead table.
+// ponytail: rows are never deleted (3 zones x 365 days a year is tiny).
+export async function dayAheadCached(date: string, zone: Zone, token: string, db: Db): Promise<Point[]> {
+  const { data } = await db.from('day_ahead').select('points').eq('zone', zone).eq('day', date).maybeSingle()
+  if (data) return data.points
+  const points = await dayAhead(date, zone, token)
+  if (points.length >= 92) await db.from('day_ahead').upsert({ zone, day: date, points }) // 92/96/100 quarter-hours with DST
+  return points
 }
 
 export async function dayAhead(date: string, zone: Zone, token: string): Promise<Point[]> {

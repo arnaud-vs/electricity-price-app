@@ -1,5 +1,5 @@
 // A device's alert thresholds per zone, keyed by its Expo push token (no accounts).
-//   GET  ?token=...&zone=BE|NL          → the device's thresholds for the zone, or null
+//   GET  ?token=...&zone=BE|NL|DE       → the device's thresholds for the zone, or null
 //   POST { token, zone, da_above, da_below, imb_above, imb_below } → save; all null removes them
 
 import { createClient } from 'npm:@supabase/supabase-js@2'

@@ -3,8 +3,8 @@ import * as Device from 'expo-device'
 import * as Notifications from 'expo-notifications'
 import Storage from 'expo-sqlite/kv-store'
 import { StatusBar } from 'expo-status-bar'
-import { useCallback, useEffect, useState } from 'react'
-import { Alert, AppState, type GestureResponderEvent, Pressable, RefreshControl, ScrollView, StyleSheet, Text, TextInput, View } from 'react-native'
+import { useCallback, useEffect, useRef, useState } from 'react'
+import { ActivityIndicator, Alert, AppState, type GestureResponderEvent, Pressable, ScrollView, StyleSheet, Text, TextInput, View } from 'react-native'
 import { SafeAreaProvider, SafeAreaView } from 'react-native-safe-area-context'
 
 // Supabase edge functions base URL. Public, not a secret.
@@ -13,7 +13,7 @@ const TZ = 'Europe/Brussels' // same clock in Amsterdam
 const QH = 15 * 60e3
 const H = 180
 
-const ZONES = [['BE', 'Belgium'], ['NL', 'Netherlands']] as const
+const ZONES = [['BE', 'Belgium', '🇧🇪'], ['NL', 'Netherlands', '🇳🇱'], ['DE', 'Germany', '🇩🇪']] as const
 type Zone = (typeof ZONES)[number][0]
 // NL imbalance in regulation state 2 has two prices: p is the shortage price, p2 the surplus price.
 type Point = { t: string; p: number; p2?: number }
@@ -31,8 +31,12 @@ Notifications.setNotificationHandler({
   handleNotification: async () => ({ shouldShowBanner: true, shouldShowList: true, shouldPlaySound: true, shouldSetBadge: false }),
 })
 
-// Last prices per zone, so the chart shows values right away and only updates when new ones arrive.
-const cached = (z: Zone): Prices | null => JSON.parse(Storage.getItemSync(`prices:${z}`) ?? 'null')
+// Last prices per zone with the time they were fetched, so the chart shows values right away.
+type Cache = { at: number; data: Prices }
+const cached = (z: Zone): Cache | null => {
+  const c = JSON.parse(Storage.getItemSync(`prices:${z}`) ?? 'null')
+  return c?.data ? c : null // older builds stored bare prices
+}
 
 const hhmm = (t: string | number) => new Date(t).toLocaleTimeString('en-GB', { timeZone: TZ, hour: '2-digit', minute: '2-digit' })
 
@@ -52,30 +56,38 @@ export default function App() {
 
 function Home() {
   const [zone, setZone] = useState<Zone>(() => (Storage.getItemSync('zone') as Zone | null) ?? 'BE')
-  const [prices, setPrices] = useState<Prices | null>(() => cached(zone))
+  const [cache, setCache] = useState<Cache | null>(() => cached(zone))
+  const prices = cache?.data
   const [error, setError] = useState(false)
   const [refreshing, setRefreshing] = useState(false)
   const [fields, setFields] = useState(EMPTY)
   const [saving, setSaving] = useState(false)
   const [idea, setIdea] = useState('')
   const [sending, setSending] = useState(false)
-  const name = ZONES.find(z => z[0] === zone)![1]
+  const [, name, flag] = ZONES.find(z => z[0] === zone)!
 
+  const zoneRef = useRef(zone)
+  zoneRef.current = zone
+
+  // Fetches the shown zone. Prices stay on screen while it runs; a result for a zone no longer shown is only cached.
   const load = useCallback(async () => {
+    const z = zoneRef.current
+    setRefreshing(true)
     try {
-      const res = await fetch(`${API}/prices?zone=${zone}`)
+      const res = await fetch(`${API}/prices?zone=${z}`)
       if (!res.ok) throw new Error(String(res.status))
-      const text = await res.text()
-      Storage.setItemSync(`prices:${zone}`, text)
-      setPrices(JSON.parse(text))
-      setError(false)
+      const c = { at: Date.now(), data: await res.json() }
+      Storage.setItemSync(`prices:${z}`, JSON.stringify(c))
+      if (zoneRef.current === z) { setCache(c); setError(false) }
     } catch {
-      setError(true)
+      if (zoneRef.current === z) setError(true)
+    } finally {
+      setRefreshing(false)
     }
-  }, [zone])
+  }, [])
 
+  // Refresh on launch, every 5 minutes while open, and when the app comes back to the foreground.
   useEffect(() => {
-    setPrices(cached(zone))
     load()
     const timer = setInterval(load, 5 * 60e3)
     const sub = AppState.addEventListener('change', s => { if (s === 'active') load() })
@@ -92,9 +104,15 @@ function Home() {
     }).catch(() => {})
   }, [zone])
 
+  // Switching zones shows the cached prices; it only fetches for a zone never loaded before.
   function pick(z: Zone) {
     Storage.setItemSync('zone', z)
+    zoneRef.current = z
     setZone(z)
+    const c = cached(z)
+    setCache(c)
+    setError(false)
+    if (!c) load()
   }
 
   async function save() {
@@ -136,35 +154,40 @@ function Home() {
     }
   }
 
-  async function refresh() {
-    setRefreshing(true)
-    await load()
-    setRefreshing(false)
-  }
-
   return (
     <SafeAreaView style={s.screen} edges={['top']}>
       <StatusBar style="dark" />
       <ScrollView contentContainerStyle={s.content} keyboardShouldPersistTaps="handled"
-        automaticallyAdjustKeyboardInsets keyboardDismissMode="interactive"
-        refreshControl={<RefreshControl refreshing={refreshing} onRefresh={refresh} />}>
-        <Text style={s.title}>Power prices</Text>
+        automaticallyAdjustKeyboardInsets keyboardDismissMode="interactive">
+        <View style={s.titleRow}>
+          <Text style={s.title}>Power prices</Text>
+          <View style={s.refreshRow}>
+            {cache && <Text style={s.muted}>Updated {hhmm(cache.at)}</Text>}
+            <Pressable onPress={load} disabled={refreshing} style={s.refresh} hitSlop={8}
+              accessibilityRole="button" accessibilityLabel="Refresh prices">
+              {refreshing ? <ActivityIndicator size="small" color="#111" /> : <Text style={s.refreshText}>↻</Text>}
+            </Pressable>
+          </View>
+        </View>
         <View style={s.zones}>
-          {ZONES.map(([z, label]) => (
+          {ZONES.map(([z, label, f]) => (
             <Pressable key={z} onPress={() => pick(z)} style={[s.zone, z === zone && s.zoneOn]}
               accessibilityRole="button" accessibilityState={{ selected: z === zone }}>
-              <Text style={[s.zoneText, z === zone && s.zoneTextOn]}>{label}</Text>
+              <Text style={[s.zoneText, z === zone && s.zoneTextOn]}>{f} {label}</Text>
             </Pressable>
           ))}
         </View>
-        {error && <Text style={s.error}>Could not load prices. Pull down to retry.</Text>}
-        {prices && <PriceCard prices={prices} />}
-        {prices?.tomorrow?.da?.length ? <TomorrowCard day={prices.tomorrow} /> : null}
+        {error && <Text style={s.error}>Could not load prices. Tap ↻ to retry.</Text>}
+        {prices && <PriceCard prices={prices} title={`${flag} ${name} today`} />}
+        {zone === 'DE' && prices && (
+          <Text style={s.muted}>German imbalance is the grid operators' live estimate (AEP-Schätzer). The final price (reBAP) follows weeks later.</Text>
+        )}
+        {prices?.tomorrow?.da?.length ? <TomorrowCard day={prices.tomorrow} title={`${flag} ${name} tomorrow`} /> : null}
 
-        <Text style={[s.h2, { marginTop: 24 }]}>Alerts for {name}</Text>
+        <Text style={[s.h2, { marginTop: 24 }]}>{flag} Alerts for {name}</Text>
         <Text style={s.muted}>
           Leave a field empty for no alert. Day-ahead alerts arrive when tomorrow's prices are published (around 13:00).
-          Imbalance alerts arrive when a quarter-hour crosses the threshold.
+          Imbalance alerts arrive for every quarter-hour past the threshold.
         </Text>
         {FIELDS.map(([f, label]) => (
           <View key={f} style={s.row}>
@@ -198,7 +221,7 @@ function Home() {
 }
 
 // Day-ahead headlines the current quarter-hour, imbalance the latest published one.
-function PriceCard({ prices: { da, imb, from, to } }: { prices: Prices }) {
+function PriceCard({ prices: { da, imb, from, to }, title }: { prices: Prices; title: string }) {
   const now = Date.now()
   const daNow = da?.find(x => +new Date(x.t) <= now && now < +new Date(x.t) + QH)
   const imbNow = imb?.at(-1)
@@ -214,6 +237,7 @@ function PriceCard({ prices: { da, imb, from, to } }: { prices: Prices }) {
   ].filter(x => x != null)
   return (
     <View style={s.card}>
+      <Text style={[s.h2, { marginBottom: 8 }]}>{title}</Text>
       <View style={s.cardHead}>
         <Headline label="Day-ahead" color={DA} value={daNow?.p} note="now" missing={da == null ? 'unavailable' : 'not published'} />
         <Headline label="Imbalance" color={IMB} value={imbNow?.p} note={imbNow && `at ${hhmm(imbNow.t)}`}
@@ -229,11 +253,11 @@ function PriceCard({ prices: { da, imb, from, to } }: { prices: Prices }) {
   )
 }
 
-function TomorrowCard({ day: { da, from, to } }: { day: Day }) {
+function TomorrowCard({ day: { da, from, to }, title }: { day: Day; title: string }) {
   const ps = da!.map(x => x.p)
   return (
     <View style={s.card}>
-      <Text style={s.h2}>Tomorrow</Text>
+      <Text style={s.h2}>{title}</Text>
       <Text style={s.muted}>Day-ahead low €{Math.round(Math.min(...ps))} · high €{Math.round(Math.max(...ps))}</Text>
       <Chart series={[{ color: DA, label: 'Day-ahead', points: da! }]} from={from} to={to} />
       <Text style={s.muted}>€/MWh per quarter-hour, tomorrow</Text>
@@ -320,6 +344,10 @@ const s = StyleSheet.create({
   screen: { flex: 1, backgroundColor: '#f5f5f4' },
   content: { padding: 16, paddingBottom: 48 },
   title: { fontSize: 28, fontWeight: '700', color: '#111' },
+  titleRow: { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between' },
+  refreshRow: { flexDirection: 'row', alignItems: 'center', gap: 8 },
+  refresh: { width: 36, height: 36, borderRadius: 18, backgroundColor: '#e7e5e4', alignItems: 'center', justifyContent: 'center' },
+  refreshText: { fontSize: 20, color: '#111' },
   zones: { flexDirection: 'row', gap: 8, marginTop: 12 },
   zone: { paddingHorizontal: 14, paddingVertical: 8, borderRadius: 999, backgroundColor: '#e7e5e4' },
   zoneOn: { backgroundColor: '#111' },

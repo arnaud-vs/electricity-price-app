@@ -1,6 +1,13 @@
 // Run: node supabase/functions/_shared/prices.test.ts
 import assert from 'node:assert'
-import { dayBounds, merge, parseA44, perIsp, toPoint } from './prices.ts'
+import { dayBounds, merge, parseA44, parseAep, perIsp, toPoint } from './prices.ts'
+
+// AEP-Schätzer CSV: comma decimals, a row without estimate skipped.
+assert.deepEqual(parseAep('Datum;Zeitzone;von;bis;Datenkategorie;Datentyp;Einheit;AEP-Schätzer;Status\r\n'
+  + '10.06.2023;UTC;13:00;13:15;AEP-Schätzer;Betrieblich;EUR/MWh;248,16;0,00\r\n'
+  + '10.06.2023;UTC;13:15;13:30;AEP-Schätzer;Betrieblich;EUR/MWh;;18,00\r\n'
+  + '10.06.2023;UTC;13:30;13:45;AEP-Schätzer;Betrieblich;EUR/MWh;-1.234,5;0,00\r\n'),
+  [{ t: '2023-06-10T13:00:00.000Z', p: 248.16 }, { t: '2023-06-10T13:30:00.000Z', p: -1234.5 }])
 
 // Normal, short (spring forward) and long (fall back) Brussels days.
 assert.deepEqual(dayBounds('2026-10-12').map(d => d.toISOString()), ['2026-10-11T22:00:00.000Z', '2026-10-12T22:00:00.000Z'])

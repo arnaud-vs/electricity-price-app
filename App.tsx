@@ -144,6 +144,7 @@ function Home() {
       const res = await fetch(`${API}/ideas`, {
         method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ text: idea }),
       })
+      if (res.status === 429) return Alert.alert('Too many ideas right now', 'Please try again later.')
       if (!res.ok) throw new Error(await res.text())
       setIdea('')
       Alert.alert('Thanks!', 'Your idea was sent.')
@@ -171,18 +172,18 @@ function Home() {
         </View>
         <View style={s.zones}>
           {ZONES.map(([z, label, f]) => (
-            <Pressable key={z} onPress={() => pick(z)} style={[s.zone, z === zone && s.zoneOn]}
+            <Pressable key={z} onPress={() => pick(z)} style={[s.zone, z === zone && s.zoneOn]} accessibilityLabel={label}
               accessibilityRole="button" accessibilityState={{ selected: z === zone }}>
-              <Text style={[s.zoneText, z === zone && s.zoneTextOn]}>{f} {label}</Text>
+              <Text style={[s.zoneText, z === zone && s.zoneTextOn]}>{f} {z}</Text>
             </Pressable>
           ))}
         </View>
         {error && <Text style={s.error}>Could not load prices. Tap ↻ to retry.</Text>}
-        {prices && <PriceCard prices={prices} title={`${flag} ${name} today`} />}
+        {prices && <PriceCard prices={prices} title={`${name} today`} />}
         {zone === 'DE' && prices && (
           <Text style={s.muted}>German imbalance is the grid operators' live estimate (AEP-Schätzer). The final price (reBAP) follows weeks later.</Text>
         )}
-        {prices?.tomorrow?.da?.length ? <TomorrowCard day={prices.tomorrow} title={`${flag} ${name} tomorrow`} /> : null}
+        {prices?.tomorrow?.da?.length ? <TomorrowCard day={prices.tomorrow} title={`${name} tomorrow`} /> : null}
 
         <Text style={[s.h2, { marginTop: 24 }]}>{flag} Alerts for {name}</Text>
         <Text style={s.muted}>
@@ -215,6 +216,10 @@ function Home() {
           accessibilityRole="button">
           <Text style={s.buttonText}>Send idea</Text>
         </Pressable>
+
+        <Text style={[s.muted, { marginTop: 32, textAlign: 'center' }]}>
+          Data: ENTSO-E Transparency Platform, Elia, TenneT, netztransparenz.de
+        </Text>
       </ScrollView>
     </SafeAreaView>
   )
